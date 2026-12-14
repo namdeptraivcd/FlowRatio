@@ -1,0 +1,21 @@
+# Local inference only, in a separate Python 3.10 venv. Install PyTorch 2.6.0 and
+# torchvision 0.21.0 CUDA wheels first. Install the pinned hpsv3 package with --no-deps:
+# pip install --no-deps 'hpsv3 @ https://codeload.github.com/MizzenAI/HPSv3/zip/bd0c5fcb5f587617b0169c07222ab78d01e2f3c2'
+accelerate==1.8.0
+datasets==3.6.0
+diffusers==0.33.1
+fire==0.7.0
+huggingface-hub==0.32.4
+matplotlib==3.10.3
+numpy==1.26.4
+omegaconf==2.3.0
+pandas==2.3.0
+peft==0.10.0
+pillow==11.0.0
+protobuf==6.31.1
+pyarrow==20.0.0
+pyyaml==6.0.2
+safetensors==0.5.3
+tensorboard==2.19.0
+transformers==4.45.2
+trl==0.8.6
