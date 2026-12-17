@@ -33,10 +33,11 @@ def test_fresh_package(tmp_path, monkeypatch):
     assert (pairs.n_prompts, pairs.k, pairs.offset, pairs.save_png_first) == (15000, 2, 0, 15000)
     assert (pairs.model, pairs.cfg, pairs.steps, pairs.resolution) == (flux.MODEL, 1., 50, 512)
     assert config["train_pairs"] == 14718 and config["updates_per_epoch"] == 1840
-    for name, n_t in (("pnapo", 1), ("v033", 4)):
+    for name, n_t, peak, floor in (("pnapo", 1, 1e-6, 2e-7), ("v033", 4, 2e-6, 4e-7)):
         args = train.parse(config["train"][name])
         assert args.data == str(out / "pairs/shard_00")
-        assert (args.n_t, args.max_epochs, args.rank, args.beta, args.lr) == (n_t, 2, 32, 2000, 1e-6)
+        assert (args.n_t, args.max_epochs, args.rank, args.beta) == (n_t, 2, 32, 2000)
+        assert (args.lr, args.min_lr, args.warmup) == (peak, floor, 500)
     assert len(ev.load_eval_prompts(ev.parse(config["evaluate"]))) == 2000
     assert not (out / "pairs").exists()
     (out / "train_prompts.jsonl").write_text("wrong inputs")

@@ -116,11 +116,15 @@ def plan(out, prompts, test):
     jobs, final = {}, {}
     for arm in ARMS:
         folder = out / "train" / arm
-        extra = (["--n_t", "1", "--n1", str(UPDATES), "--n2", str(END)] if arm == "pnapo" else
-                 ["--n_t", "4", "--winner_cap", "0.15", "--winner_decay", "0.9"])
+        if arm == "pnapo":
+            peak_lr, min_lr = "1e-6", "2e-7"
+            extra = ["--n_t", "1", "--n1", str(UPDATES), "--n2", str(END)]
+        else:
+            peak_lr, min_lr = "2e-6", "4e-7"
+            extra = ["--n_t", "4", "--winner_cap", "0.15", "--winner_decay", "0.9"]
         jobs[arm] = [*COMMON, "--data", str(out / "pairs/shard_00"), "--out", str(folder), "--methods", arm,
                      "--finetune", "lora", "--rank", "32", "--lora_alpha", "32", "--beta", "2000",
-                     "--lr", "1e-6", "--min_lr", "2e-7", "--warmup", "500", "--batch_pairs", "1",
+                     "--lr", peak_lr, "--min_lr", min_lr, "--warmup", "500", "--batch_pairs", "1",
                      "--grad_accum", str(ACCUM), "--max_epochs", str(EPOCHS), "--dr_scale", "100",
                      "--t_mode", "uniform", *extra, "--val_permille", str(HOLDOUT), "--val_pairs", "32",
                      "--val_batch_pairs", "1", "--val_every", str(END), "--save_each_epoch", "--resume",

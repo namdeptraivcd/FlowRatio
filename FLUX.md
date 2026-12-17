@@ -76,11 +76,18 @@ Repo chứa [15.000 prompt DiffusionDB](assets/flux1dev/train_prompts.jsonl) kè
 | Precision | BF16, tham số LoRA train ở FP32, gradient checkpointing |
 | Optimizer | AdamW, β₁ 0,9, β₂ 0,999, weight decay 0, clip norm 1 |
 | β của loss | 2.000 |
-| Learning rate | Warmup 500 bước đến 1e-6, giữ đến hết epoch 1, cosine xuống 2e-7 ở cuối epoch 2 |
+| Lịch learning rate | Warmup tuyến tính trong 500 bước, giữ mức đỉnh đến bước 1.840, giảm theo cosine đến bước 3.680 |
 | Batch | 1 cặp mỗi microbatch, tích lũy 8 lần, lần cập nhật cuối mỗi epoch dùng 6 cặp |
 | Ngân sách mỗi LoRA | 2 epoch, 1.840 bước mỗi epoch, seed 0 |
 
-Các tham số rank, β, learning rate đỉnh, warmup và guidance tham khảo [PNAPO, mục 5](https://arxiv.org/html/2605.09433v1#S5) và [phụ lục E.1](https://arxiv.org/html/2605.09433v1#A5.SS1). Lịch cosine, số epoch, độ phân giải và tập con 15.000 prompt là cấu hình của thử nghiệm này.
+| Phương pháp | LR đỉnh | LR cuối epoch 2 |
+|---|---:|---:|
+| PNAPO | `1e-6` | `2e-7` |
+| FlowRatio v0.3.3 | `2e-6` | `4e-7` |
+
+LR đỉnh của PNAPO, rank, β, warmup và guidance tham khảo [PNAPO, mục 5](https://arxiv.org/html/2605.09433v1#S5) và [phụ lục E.1](https://arxiv.org/html/2605.09433v1#A5.SS1). LR của FlowRatio là lựa chọn thử nghiệm trên FLUX. Khi báo cáo kết quả, ghi rõ LR của mỗi phương pháp.
+
+Nếu đã tạo `plan.json` với LR cũ, hãy thay `experiment-01` ở bước 1 bằng tên thư mục mới, ví dụ `experiment-02`. Runner kiểm tra kế hoạch đã lưu để tránh ghép checkpoint từ hai lịch LR khác nhau.
 
 ## 4. Theo dõi, tiếp tục và lấy checkpoint
 
