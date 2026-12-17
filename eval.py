@@ -27,6 +27,7 @@ import torch
 from filelock import FileLock
 
 from pv01.artifacts import checkpoint_identity, read_json, write_json
+from pv01 import flux
 from pv01.noise import latent_shape, make_noise_batch
 from pv01.prompts import load_named
 from pv01.rewards import build_scorers
@@ -162,6 +163,9 @@ def proto_dir(a):
 
 def default_encode(pipe, a, device):
     def enc(prompts):
+        if getattr(a, "model", None) == flux.MODEL:
+            pe, po = flux.encode(pipe, prompts, device, a.max_sequence_length)
+            return dict(prompt_embeds=pe, pooled_prompt_embeds=po)
         pe, npe, po, npo = pipe.encode_prompt(prompt=prompts, prompt_2=None, prompt_3=None, device=device,
                                               num_images_per_prompt=1, do_classifier_free_guidance=a.cfg > 1,
                                               max_sequence_length=a.max_sequence_length)
@@ -420,6 +424,8 @@ def generate_and_score(a, pipe=None, scorers=None, device=None, encode_fn=None):
             for c in range(0, len(todo), a.batch):
                 chunk = todo[c:c + a.batch]
                 lat = make_noise_batch([EVAL_SEED0 + 1000 * i + s for i, s in chunk], shape, dtype).to(device)
+                if a.model == flux.MODEL:
+                    lat = flux.pack(lat)
                 with torch.no_grad():
                     kw = encode_fn([items[i][1] for i, _ in chunk])
                     ims = pipe(latents=lat, num_inference_steps=a.steps, guidance_scale=a.cfg,
@@ -458,6 +464,8 @@ def model_labels(a):
               "flowratio_v03_3ep": "FlowRatio v0.3 (3 epochs)", "flowratio_v03_5ep": "FlowRatio v0.3 (5 epochs)"}
     if Path(a.model).name == "stable-diffusion-3-medium-diffusers":
         labels["base"] = "SD3-M"
+    elif a.model == flux.MODEL:
+        labels["base"] = "FLUX.1-dev"
     return labels
 
 

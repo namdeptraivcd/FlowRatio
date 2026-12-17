@@ -84,7 +84,8 @@ def save_checkpoint(root, save_adapter, optimizer, control, step, micro, gen, st
         stage = Path(tmp) / "bundle"
         stage.mkdir()
         save_adapter(stage)
-        state = dict(step=step, micro=micro, optimizer=optimizer.state_dict(), winner_ema=control.ema,
+        state = dict(step=step, micro=micro, optimizer=optimizer.state_dict(),
+                     winner_ema=control.ema if control is not None else None,
                      timestep_rng=gen.get_state(), row_rng=starts_gen.get_state(), cpu_rng=torch.get_rng_state(),
                      cuda_rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else None)
         torch.save(state, stage / "training_state.pt")
@@ -104,5 +105,6 @@ def restore_checkpoint(path, tr, optimizer, control, gen, starts_gen, device, ad
     torch.set_rng_state(state["cpu_rng"])
     if device.type == "cuda":
         torch.cuda.set_rng_state(state["cuda_rng"], device)
-    control.ema = state["winner_ema"]
+    if control is not None:
+        control.ema = state["winner_ema"]
     return state["step"], state["micro"]

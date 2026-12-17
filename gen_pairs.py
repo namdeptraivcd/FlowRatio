@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 from pv01.artifacts import checkpoint_identity, read_json, write_json
+from pv01 import flux
 from pv01.noise import image_seed, latent_shape, make_noise_batch, noise_sum
 from pv01.prompts import exclusion_keys, key, load_prompt_file
 from pv01.rewards import build_scorers
@@ -72,6 +73,8 @@ def _mm(path, shape, dtype):
 def default_encode_fn(pipe, a, device):
     @torch.no_grad()
     def enc(prompts):
+        if getattr(a, "model", None) == flux.MODEL:
+            return flux.encode(pipe, prompts, device, a.max_sequence_length)
         pe, _, po, _ = pipe.encode_prompt(prompt=prompts, prompt_2=None, prompt_3=None, device=device,
                                           num_images_per_prompt=1, do_classifier_free_guidance=False,
                                           max_sequence_length=a.max_sequence_length)
@@ -80,6 +83,9 @@ def default_encode_fn(pipe, a, device):
 
 
 def run(a, pipe=None, encode_fn=None, scorers=None, device=None):
+    is_flux = a.model == flux.MODEL
+    if is_flux and (a.cfg != flux.GUIDANCE or a.resolution % 16 or a.max_sequence_length > 512):
+        raise ValueError("Use FLUX guidance 1, resolution divisible by 16 and at most 512 T5 tokens")
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     if a.require_cuda and torch.device(device).type != "cuda":
         raise RuntimeError("Pair generation requires CUDA")
@@ -203,8 +209,13 @@ def run(a, pipe=None, encode_fn=None, scorers=None, device=None):
             kw = dict(negative_prompt_embeds=null[0][None].expand(b * K, -1, -1),
                       negative_pooled_prompt_embeds=null[1][None].expand(b * K, -1))
         with torch.no_grad():
-            x0 = pipe(prompt_embeds=pe, pooled_prompt_embeds=po, latents=xT.to(device), num_inference_steps=a.steps,
+            initial = flux.pack(xT) if is_flux else xT
+            x0 = pipe(prompt_embeds=pe, pooled_prompt_embeds=po, latents=initial.to(device), num_inference_steps=a.steps,
                       guidance_scale=a.cfg, height=a.resolution, width=a.resolution, output_type="latent", **kw).images
+            if is_flux:
+                x0 = flux.unpack(x0, *shape[-2:])
+                if x0.shape != xT.shape or not torch.isfinite(x0).all():
+                    raise ValueError("Invalid FLUX latent batch")
             if "t_grid" not in info:
                 info["t_grid"] = [float(s) for s in pipe.scheduler.sigmas[:-1]]
                 write_json(info_path, info)

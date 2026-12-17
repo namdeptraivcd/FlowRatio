@@ -40,7 +40,7 @@ import time
 import numpy as np
 import torch
 
-from pv01 import v031
+from pv01 import flux, v031
 from pv01.artifacts import read_json, write_json
 from pv01.data import PairDataset, mixed_reward_gaps
 from pv01.losses import (alpha_for_pair_kl, auto_tau, bridge_noise, dmean, edit_stats, fr_margin, fr_objective,
@@ -110,7 +110,7 @@ def parse(argv=None):
     ap.add_argument("--winner_cap", type=float, default=0.15, help="auxiliary/main gradient norm cap before clipping")
     ap.add_argument("--winner_decay", type=float, default=0.9, help="v031/v033 winner EMA decay per update")
     ap.add_argument("--min_lr", type=float, default=5e-6, help="cosine floor after the LR plateau")
-    ap.add_argument("--resume", action="store_true", help="v031/v032/v033: continue the latest complete optimizer checkpoint")
+    ap.add_argument("--resume", action="store_true", help="v031/v032/v033 and FLUX PNAPO: resume optimizer state")
     ap.add_argument("--hold_steps", type=int, help="v032: last update on the LR plateau, including warmup")
     ap.add_argument("--winner_cfg", type=float, help="v032: winner guidance, default 1 (conditional only)")
     ap.add_argument("--winner_huber", type=float, help="v032: Huber transition in beta-scaled units")
@@ -123,7 +123,7 @@ def parse(argv=None):
     ap.add_argument("--val_every", type=int, default=100)
     ap.add_argument("--save_every", type=int, default=500)
     ap.add_argument("--save_each_epoch", action="store_true", default=argparse.SUPPRESS,
-                    help="v032/v033: finish the partial batch at every epoch boundary and checkpoint there")
+                    help="Finish the partial batch at every epoch boundary and checkpoint there")
     ap.add_argument("--log_every", type=int, default=10)
     ap.add_argument("--num_workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
@@ -137,6 +137,13 @@ def parse(argv=None):
     if bool(a.reward_mix) != bool(a.reward_scores):
         ap.error("use --reward_mix and --reward_scores together")
     names = {tok.strip().split(":")[0] for tok in a.methods.split(",")}
+    flux_pnapo = a.model == flux.MODEL and a.methods == "pnapo"
+    if a.model == flux.MODEL:
+        if (a.methods not in ("v033", "pnapo") or a.finetune != "lora" or a.reward_mix
+                or not a.max_epochs or not getattr(a, "save_each_epoch", False)
+                or not 0 < a.min_lr <= a.lr or a.warmup < 0 or a.val_every < 1 or a.val_pairs < 1
+                or (flux_pnapo and a.n_t != 1)):
+            ap.error("FLUX requires v033 or pnapo LoRA, epoch saves, a valid cosine floor and original labels")
     extra = ("winner_cfg", "winner_huber", "null_condition", "hold_steps")
     if "v032" in names:
         if (a.methods != "v032" or a.n_t != 2 or a.t_mode != "uniform" or a.finetune != "lora"
@@ -162,10 +169,10 @@ def parse(argv=None):
             ap.error("v031/v033 require one LoRA, --n_t 4, uniform time, original rewards, --max_epochs and saves")
         if not (0 < a.min_lr <= a.lr and 0 <= a.winner_cap <= 1 and 0 <= a.winner_decay < 1 and a.warmup >= 0):
             ap.error("invalid batch winner LR, warmup, cap or decay")
-    elif a.resume and a.methods != "v032":
-        ap.error("--resume requires v031, v032 or v033")
-    if getattr(a, "save_each_epoch", False) and a.methods not in ("v032", "v033"):
-        ap.error("--save_each_epoch requires v032 or v033")
+    elif a.resume and a.methods != "v032" and not flux_pnapo:
+        ap.error("--resume requires v031, v032, v033 or FLUX PNAPO")
+    if getattr(a, "save_each_epoch", False) and a.methods not in ("v032", "v033") and not flux_pnapo:
+        ap.error("--save_each_epoch requires v032, v033 or FLUX PNAPO")
     return a
 
 
@@ -273,11 +280,14 @@ def allreduce_mean(params, world):
 
 
 def load_transformer(a, dtype):
-    from diffusers import SD3Transformer2DModel
+    if a.model == flux.MODEL:
+        from diffusers import FluxTransformer2DModel as Transformer
+    else:
+        from diffusers import SD3Transformer2DModel as Transformer
     if a.transformer_config:
         torch.manual_seed(1234)                              # identical tiny weights in every process
-        return SD3Transformer2DModel.from_config(json.load(open(a.transformer_config))).to(dtype)
-    return SD3Transformer2DModel.from_pretrained(a.model, subfolder="transformer", revision=a.revision, torch_dtype=dtype)
+        return Transformer.from_config(json.load(open(a.transformer_config))).to(dtype)
+    return Transformer.from_pretrained(a.model, subfolder="transformer", revision=a.revision, torch_dtype=dtype)
 
 
 def main(argv=None):
@@ -292,8 +302,11 @@ def main(argv=None):
     save_each_epoch = getattr(a, "save_each_epoch", False)
     use_null = use_v032 and a.winner_cfg > 1
     guarded = batch_winner or use_v032
-    if guarded and world != 1:
-        raise ValueError(f"{a.methods} requires one process for the per-update winner gradient cap")
+    is_flux = a.model == flux.MODEL
+    predict = flux.velocity if is_flux else velocity
+    checkpointed = guarded or is_flux
+    if checkpointed and world != 1:
+        raise ValueError(f"{a.methods} requires one process for resumable updates")
     methods = list(specs)
     state_keys = {}
     for m, spec in specs.items():
@@ -318,8 +331,8 @@ def main(argv=None):
     usable_pairs = (len(ds) // global_micro_batch) * global_micro_batch
     if not usable_pairs:
         raise ValueError(f"Training needs at least {global_micro_batch} eligible train pairs")
-    if balanced_rows and usable_pairs != len(ds):
-        raise ValueError("v033 requires a microbatch size that divides the number of training pairs")
+    if (balanced_rows or is_flux) and usable_pairs != len(ds):
+        raise ValueError("The microbatch size must divide the number of training pairs")
     total_micro = a.max_steps * a.grad_accum
     micro_per_epoch = usable_pairs // global_micro_batch
     updates_per_epoch = math.ceil(micro_per_epoch / a.grad_accum)
@@ -328,14 +341,14 @@ def main(argv=None):
         a.max_steps = (total_micro + a.grad_accum - 1) // a.grad_accum
         if save_each_epoch:
             a.max_steps = a.max_epochs * updates_per_epoch
-    if batch_winner:
+    if batch_winner or is_flux:
         hold_steps = updates_per_epoch
         if a.warmup > hold_steps:
             raise ValueError(f"{a.methods} warmup must finish within the first epoch")
     if use_v032:
         from pv01.v032 import GuidedWinnerControl, winner_confidence
         hold_steps = a.hold_steps
-    if use_v032 or balanced_rows:
+    if use_v032 or balanced_rows or is_flux:
         if (use_v032 and hold_steps >= a.max_steps) or not len(val):
             raise ValueError(f"{a.methods} requires a valid schedule and nonempty held-out validation data")
         if ds.info["model"] != a.model or ds.info["revision"] != a.revision:
@@ -347,7 +360,10 @@ def main(argv=None):
             for directory in ds.dirs:
                 info = read_json(Path(directory) / "info.json")
                 if (info.get("cfg"), info.get("model"), info.get("revision")) != (1., a.model, a.revision):
-                    raise ValueError(f"{directory}: expected CFG 1 pairs from the same SD3 model and revision")
+                    raise ValueError(f"{directory}: expected CFG 1 pairs from the same model and revision")
+                if is_flux and (not info.get("complete") or info.get("lora") != "none"
+                                or info.get("label_reward") != "hpsv2"):
+                    raise ValueError(f"{directory}: expected complete FLUX base pairs ranked by HPSv2.1")
     grid = ds.info.get("t_grid")
     if a.t_mode == "grid":
         if any(read_json(Path(directory) / "info.json").get("t_grid") != grid for directory in ds.dirs[1:]):
@@ -389,7 +405,7 @@ def main(argv=None):
         for m in methods:
             torch.manual_seed(a.seed)                                      # same initialization across methods and ranks
             tr.add_adapter(LoraConfig(r=a.rank, lora_alpha=a.lora_alpha, init_lora_weights="gaussian",
-                                      target_modules=LORA_TARGETS), adapter_name=m)
+                                      target_modules=flux.LORA_TARGETS if is_flux else LORA_TARGETS), adapter_name=m)
         for m in methods:
             params[m] = [p for n, p in tr.named_parameters() if "lora_" in n and f".{m}." in n]
             for p in params[m]:
@@ -411,6 +427,7 @@ def main(argv=None):
                                 eps=1e-8, foreach=False if a.finetune == "full" else None)
             for m in methods}
     warm = lambda step: min(1.0, (step + 1) / max(1, a.warmup))           # PNAPO: linear warmup, then constant
+    control = None
     if batch_winner:
         control = v031.WinnerControl(params[a.methods], a.beta, a.winner_cap, a.winner_decay)
     if use_v032:
@@ -420,15 +437,15 @@ def main(argv=None):
         if a.finetune == "lora":
             tr.set_adapter(m)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-            return velocity(tr, X, T, pe, po, wdtype).float()
+            return predict(tr, X, T, pe, po, wdtype).float()
 
     @torch.no_grad()
     def reference(X, T, pe, po):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
             if ref_model is not None:
-                return velocity(ref_model, X, T, pe, po, wdtype).float()
+                return predict(ref_model, X, T, pe, po, wdtype).float()
             with adapters_disabled(tr):
-                return velocity(tr, X, T, pe, po, wdtype).float()
+                return predict(tr, X, T, pe, po, wdtype).float()
 
     def states(b, t, ew, el):
         xtw, xtl = interpolate(b["x0_w"], ew, t), interpolate(b["x0_l"], el, t)
@@ -633,11 +650,14 @@ def main(argv=None):
             logf.flush()
 
     def save_adapter(m, path):
-        from diffusers import StableDiffusion3Pipeline
+        if is_flux:
+            from diffusers import FluxPipeline as Pipeline
+        else:
+            from diffusers import StableDiffusion3Pipeline as Pipeline
         from peft.utils import get_peft_model_state_dict
         adapter_state = {k: v for k, v in tr.state_dict().items() if "lora_" in k and f".{m}." in k}
         sd = get_peft_model_state_dict(tr, state_dict=adapter_state, adapter_name=m)
-        StableDiffusion3Pipeline.save_lora_weights(path, transformer_lora_layers=sd)
+        Pipeline.save_lora_weights(path, transformer_lora_layers=sd)
 
     def save(tag):
         if world > 1:
@@ -658,10 +678,12 @@ def main(argv=None):
         metadata = vars(a) | {"specs": specs, "world": world, **stats, "data_info": ds.info, "wt_table": wt_table}
         if mix_info is not None:
             metadata["reward_mix"] = dict(recipe=a.reward_mix, **mix_info)
-        if guarded:
+        if checkpointed:
             metadata.pop("resume")
             metadata.update(hold_steps=hold_steps, lr_schedule="warmup_hold_cosine",
-                            draws=2 if batch_winner else 1, strata_per_draw=2)
+                            draws=2 if batch_winner else 1, strata_per_draw=2 if guarded else a.n_t)
+            if is_flux:
+                metadata.update(guidance_scale=flux.GUIDANCE, lora_targets=flux.LORA_TARGETS)
             if balanced_rows:
                 metadata.update(row_sampling="both_tracked_without_replacement", winner_rule="batch_signed_ema")
             if use_v032:
@@ -679,14 +701,14 @@ def main(argv=None):
                     raise ValueError(f"{meta_path}: use --resume with the same inputs or a new output directory")
             elif (Path(a.out) / a.methods).exists():
                 raise ValueError(f"Missing run metadata in {a.out}")
-        if not guarded or not meta_path.exists():
+        if not checkpointed or not meta_path.exists():
             write_json(meta_path, json.loads(json.dumps(metadata, default=str)))
 
     # ------------------------------------------------------------------ loop
     gen = torch.Generator().manual_seed(a.seed * 1000 + rank)        # t, xi: shared by methods, differ by rank
     starts_gen = torch.Generator().manual_seed(a.seed * 1000 + rank + 1_000_000)
     step, micro, epoch, skip = 0, 0, 0, 0
-    if guarded:
+    if checkpointed:
         adapter_dir = Path(a.out) / a.methods
         latest = max(adapter_dir.glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]), default=None)
         if latest is not None:
@@ -701,7 +723,7 @@ def main(argv=None):
             epoch, skip = divmod(micro * global_micro_batch, usable_pairs)
             log({"step": step, "resume_from": str(latest), "pairs_seen": micro * global_micro_batch})
     if not step:
-        log({"step": 0, **stats, **({} if use_v032 or balanced_rows else {"val": validate(0) if rank == 0 else {}})})
+        log({"step": 0, **stats, **({} if use_v032 or balanced_rows or is_flux else {"val": validate(0) if rank == 0 else {}})})
     t0, agg = time.time(), {}
     trajectory_samples = []
     tr.train()
@@ -710,7 +732,7 @@ def main(argv=None):
         dl = torch.utils.data.DataLoader(torch.utils.data.Subset(ds, perm[skip + rank:usable_pairs:world]), batch_size=a.batch_pairs,
                                          shuffle=False, drop_last=True, num_workers=a.num_workers,
                                          pin_memory=dev.type == "cuda", persistent_workers=False,
-                                         generator=torch.Generator().manual_seed(a.seed + epoch) if guarded else None)
+                                         generator=torch.Generator().manual_seed(a.seed + epoch) if checkpointed else None)
         skip = 0
         for b in dl:
             b = {k: v.to(dev, non_blocking=True) for k, v in b.items()}
@@ -804,7 +826,7 @@ def main(argv=None):
                 agg[m].setdefault("grad_norm", []).append(float(gn))
                 for g in opts[m].param_groups:
                     g["lr"] = (v031.learning_rate(step + 1, a.lr, a.warmup, hold_steps, a.max_steps, a.min_lr)
-                               if guarded else specs[m]["lr"] * lr)
+                               if checkpointed else specs[m]["lr"] * lr)
                 opts[m].step()
                 opts[m].zero_grad(set_to_none=True)
             step += 1
@@ -816,7 +838,7 @@ def main(argv=None):
                     agg[a.methods]["margin_target_corr"] = [float(normalized[0] @ normalized[1])]
                     trajectory_samples.clear()
                 log({"step": step, "warmup": round(lr, 4), "sec_per_step": round((time.time() - t0) / a.log_every, 3),
-                     **({"lr": opts[a.methods].param_groups[0]["lr"]} if guarded else {}),
+                     **({"lr": opts[a.methods].param_groups[0]["lr"]} if checkpointed else {}),
                      **{m: {k: round(float(np.mean(v)), 6) for k, v in agg[m].items()} for m in methods}})
                 t0, agg = time.time(), {}
             if step % a.val_every == 0 or step == a.max_steps:
@@ -824,7 +846,7 @@ def main(argv=None):
                 if a.max_epochs is not None:
                     record["pairs_seen"] = micro * global_micro_batch
                 log(record)
-            if guarded and (save_now or step == a.max_steps):
+            if checkpointed and (save_now or step == a.max_steps):
                 v031.save_checkpoint(adapter_dir, lambda p: save_adapter(a.methods, p), opts[a.methods],
                                      control, step, micro, gen, starts_gen, dev)
                 print(f"Saved {a.methods} checkpoint-{step} after {micro * global_micro_batch} pairs", flush=True)
@@ -839,7 +861,7 @@ def main(argv=None):
             allc = [torch.zeros_like(c) for _ in range(world)]
             torch.distributed.all_gather(allc, c)
             assert all(torch.allclose(x, allc[0], rtol=1e-6, atol=1e-6) for x in allc), f"ranks out of sync ({m})"
-    if use_v032 or balanced_rows:
+    if use_v032 or balanced_rows or is_flux:
         # Publish the usual final/ path without duplicating the last adapter.
         link = adapter_dir / "final"
         target = adapter_dir / f"checkpoint-{step}"

@@ -12,9 +12,13 @@ LORA_TARGETS = ["attn.add_k_proj", "attn.add_q_proj", "attn.add_v_proj", "attn.t
 
 
 def load_pipeline(model, revision, device, *, local_files_only=False, dtype=torch.bfloat16):
-    from diffusers import StableDiffusion3Pipeline
+    from . import flux
+    if model == flux.MODEL:
+        from diffusers import FluxPipeline as Pipeline
+    else:
+        from diffusers import StableDiffusion3Pipeline as Pipeline
 
-    pipe = StableDiffusion3Pipeline.from_pretrained(
+    pipe = Pipeline.from_pretrained(
         model, revision=revision, torch_dtype=dtype, local_files_only=local_files_only)
     # Component configs can leave nested weights at their declared dtype.
     return pipe.to(device=device, dtype=dtype)
@@ -48,9 +52,20 @@ def local_lora_kwargs(path):
 
 
 def load_lora_into(transformer, path: str, adapter_name: str):
-    from diffusers import StableDiffusion3Pipeline
+    from diffusers import FluxTransformer2DModel, StableDiffusion3Pipeline
     from diffusers.utils import convert_unet_state_dict_to_peft
-    from peft import set_peft_model_state_dict
+    from peft import get_peft_model_state_dict, set_peft_model_state_dict
+    if isinstance(transformer, FluxTransformer2DModel):
+        from safetensors.torch import load_file
+        weights = load_file(str(Path(path) / "pytorch_lora_weights.safetensors"))
+        state = {k.removeprefix("transformer."): v for k, v in weights.items()}
+        expected = get_peft_model_state_dict(transformer, adapter_name=adapter_name)
+        if state.keys() != expected.keys():
+            raise ValueError(f"Incomplete FLUX LoRA in {path}")
+        result = set_peft_model_state_dict(transformer, state, adapter_name=adapter_name)
+        if result.unexpected_keys:
+            raise ValueError(f"Unexpected FLUX weights: {result.unexpected_keys[:3]}")
+        return
     sd = StableDiffusion3Pipeline.lora_state_dict(path, **local_lora_kwargs(path))
     sd = sd[0] if isinstance(sd, tuple) else sd
     sd = convert_unet_state_dict_to_peft({k.replace("transformer.", ""): v for k, v in sd.items()

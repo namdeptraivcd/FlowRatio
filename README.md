@@ -1,5 +1,9 @@
 # PNAPO và FlowRatio trên cặp noise-tracked
 
+## FLUX.1-dev trên một GPU
+
+[Hướng dẫn cài đặt và chạy FLUX.1-dev](FLUX.md) dùng 15.000 prompt DiffusionDB có sẵn trong repo. Lệnh mặc định sinh mới 30.000 ảnh ở guidance 1, gán nhãn 15.000 cặp bằng HPSv2.1 và train hai LoRA PNAPO và FlowRatio v0.3.3 trong 2 epoch. Thêm `--stage all` để đánh giá cả ba mô hình trên 2.000 prompt OPDv1.
+
 ## FlowRatio v0.3.3 trên SD3-M
 
 v0.3.3 dùng cả hai noise đã lưu của mỗi cặp ảnh. Mỗi noise được dùng làm điểm bắt đầu chung cho winner và loser, với hai timestep phân tầng. Loss khớp margin trung bình với chênh lệch reward HPSv2.1 đã hiệu chuẩn. Nhánh bảo vệ winner giới hạn norm gradient bổ sung ở 15% norm gradient matching.
