@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,7 +13,8 @@ import gen_pairs
 import report_opdv1_ci as ci
 import run_flux_v033 as run
 import train
-from pv01 import flux
+from pv01 import flux, v031
+from pv01.losses import shared_start_noises
 from pv01.rewards import FakeReward
 from tiny import fake_encode, tiny_pipe
 
@@ -43,6 +45,64 @@ def test_fresh_package(tmp_path, monkeypatch):
     (out / "train_prompts.jsonl").write_text("wrong inputs")
     with pytest.raises(ValueError, match="Unexpected training file"):
         run.main()
+
+
+def test_h200_profile_changes_only_throughput(tmp_path):
+    """The H200 plan may only differ from the H100 reference in batch sizes, never in training."""
+    out = tmp_path / run.RUN
+    out.mkdir()
+    _, prompts, test = run.freeze_inputs(out)
+    h100, h200 = (run.plan(out, prompts, test, name) for name in ("h100", "h200"))
+    assert h200["train"] == h100["train"]
+    assert {k: v for k, v in h200.items() if k not in ("generate", "evaluate")} == \
+        {k: v for k, v in h100.items() if k not in ("generate", "evaluate")}
+    fields = ("batch_images", "text_batch", "vae_batch")
+    ref, fast = gen_pairs.parse(h100["generate"]), gen_pairs.parse(h200["generate"])
+    assert [getattr(ref, f) for f in fields] == [8, 8, 4] and [getattr(fast, f) for f in fields] == [16, 16, 8]
+    for name in vars(ref):
+        if name not in fields:
+            assert getattr(ref, name) == getattr(fast, name), name
+    ref, fast = ev.parse(h100["evaluate"]), ev.parse(h200["evaluate"])
+    assert (ref.batch, ref.score_batch, fast.batch, fast.score_batch) == (2, 8, 4, 16)
+    for name in vars(ref):
+        if name not in ("batch", "score_batch"):
+            assert getattr(ref, name) == getattr(fast, name), name
+
+
+def test_profile_switch_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "check_assets", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["run_flux_v033.py", "--runs", str(tmp_path), "--prepare-only"])
+    run.main()
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--profile", "h200"])
+    with pytest.raises(ValueError, match="Resume with the profile"):
+        run.main()
+
+
+def test_h200_profile_requires_large_gpu(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda i: SimpleNamespace(name="NVIDIA H100 80GB HBM3", total_memory=80 * 2**30))
+    run.check_gpu("h100")
+    with pytest.raises(RuntimeError, match="--profile h100"):
+        run.check_gpu("h200")
+
+
+def test_balanced_noise_and_independent_times():
+    n = 128
+    t, rows = v031.trajectory_draws(n, torch.Generator().manual_seed(0),
+                                    torch.Generator().manual_seed(1), 0., balanced=True)
+    times = t.view(2, 2, n)
+    assert (times[:, 0] < .5).all() and (times[:, 1] >= .5).all()
+    assert not torch.equal(times[0], times[1])
+    a, b, c, d = rows.view(4, n)
+    assert a.any() and (~a).any()
+    assert torch.equal(a, b) and torch.equal(c, d) and torch.equal(a, ~c)
+    x = torch.ones(4 * n, 1)
+    ew, el, shared, cross_w, cross_l = shared_start_noises(x, -x, t, 0., "row", choose_w=rows)
+    assert shared.all() and torch.equal(ew, el)
+    assert torch.equal(cross_w, ~rows) and torch.equal(cross_l, rows)
+    assert (ew.view(4, n).sum(0) == 0).all()
 
 
 def tiny_flux():

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from eval import TABLE_DISPLAY_METRICS, model_labels
-from eval_sd3m_v04 import PAPER_METRICS
+from pv01.verify import PAPER_METRICS
 from pv01.artifacts import read_json, write_json
 
 

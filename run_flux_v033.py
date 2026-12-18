@@ -1,7 +1,12 @@
-"""Build 15k fresh FLUX pairs, train both LoRAs, and optionally evaluate on OPDv1."""
+"""Build 15k fresh FLUX pairs, train both LoRAs, and optionally evaluate on OPDv1.
+
+Pick the GPU profile with --profile. Both profiles train with identical hyperparameters; h200 only raises the
+batch sizes of pair generation, rendering and scoring to use the extra memory of a 141 GB card.
+"""
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import math
@@ -9,19 +14,17 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
 
 from filelock import FileLock
 import torch
 
 import eval as ev
-from eval_sd3m_v04 import PAPER_METRICS, freeze_prompts
 import gen_pairs
-from prepare_sd3m_v04_data import check_shard
 from pv01 import flux
 from pv01.artifacts import checkpoint_identity, read_json, write_json
 from pv01.data import is_val
 from pv01.prompts import key, load_prompt_file
+from pv01.verify import PAPER_METRICS, check_shard, freeze_prompts
 import report_opdv1_ci as ci
 import train
 
@@ -37,6 +40,32 @@ UPDATES = math.ceil(TRAIN / ACCUM)
 END = UPDATES * EPOCHS
 ARMS = ("pnapo", "v033")
 COMMON = ["--model", flux.MODEL, "--revision", flux.REVISION, "--require_cuda"]
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Throughput settings only. Changing them never touches the training hyperparameters."""
+    description: str
+    min_memory_gib: float   # refuse to start on a smaller card instead of failing with OOM hours later
+    pair_images: int        # images per FLUX sampling batch during pair generation (two per prompt)
+    text_batch: int         # prompts per T5/CLIP encoding batch
+    vae_batch: int          # latents per VAE decode batch
+    render_batch: int       # 1024 px evaluation images per FLUX sampling batch
+    score_batch: int        # images per reward-model batch during evaluation
+
+
+PROFILES = {
+    "h100": Profile("H100 80 GB (reference run)", 0, pair_images=8, text_batch=8, vae_batch=4,
+                    render_batch=2, score_batch=8),
+    "h200": Profile("H200 141 GB", 120, pair_images=16, text_batch=16, vae_batch=8,
+                    render_batch=4, score_batch=16),
+}
+
+# Peak LR, LR at the end of epoch 2, and method-specific trainer flags.
+ARM_SETTINGS = {
+    "pnapo": ("1e-6", "2e-7", ["--n_t", "1", "--n1", str(UPDATES), "--n2", str(END)]),
+    "v033": ("2e-6", "4e-7", ["--n_t", "4", "--winner_cap", "0.15", "--winner_decay", "0.9"]),
+}
 
 
 def verified_input(name, expected):
@@ -59,7 +88,7 @@ def freeze_inputs(out):
     folder.mkdir(exist_ok=True)
     content = verified_input("opdv1_2000.txt", TEST_HASH)
     selection = json.loads(verified_input("prompt_selection.json", SELECTION_HASH))
-    test = freeze_prompts(SimpleNamespace(count=TEST, out=folder, dry_run=False), content, selection)
+    test = freeze_prompts(folder, TEST, content, selection)
     prompts = load_prompt_file(str(dest))
     keys = set(map(key, prompts))
     if len(prompts) != N or len(keys) != N or "" in keys or keys.intersection(map(key, load_prompt_file(str(test)))):
@@ -108,46 +137,74 @@ def check_assets(evaluate, download=False):
     print(f"Offline model ready at {path}", flush=True)
 
 
-def plan(out, prompts, test):
-    generation = [*COMMON, "--out", str(out / "pairs"), "--prompts", str(prompts),
-                  "--n_prompts", str(N), "--save_png_first", str(N), "--base_seed", "0", "--k", "2",
-                  "--cfg", "1", "--steps", "50", "--resolution", "512", "--max_sequence_length", "128",
-                  "--batch_images", "8", "--text_batch", "8", "--vae_batch", "4", "--label_reward", "hpsv2"]
-    jobs, final = {}, {}
-    for arm in ARMS:
-        folder = out / "train" / arm
-        if arm == "pnapo":
-            peak_lr, min_lr = "1e-6", "2e-7"
-            extra = ["--n_t", "1", "--n1", str(UPDATES), "--n2", str(END)]
-        else:
-            peak_lr, min_lr = "2e-6", "4e-7"
-            extra = ["--n_t", "4", "--winner_cap", "0.15", "--winner_decay", "0.9"]
-        jobs[arm] = [*COMMON, "--data", str(out / "pairs/shard_00"), "--out", str(folder), "--methods", arm,
-                     "--finetune", "lora", "--rank", "32", "--lora_alpha", "32", "--beta", "2000",
-                     "--lr", peak_lr, "--min_lr", min_lr, "--warmup", "500", "--batch_pairs", "1",
-                     "--grad_accum", str(ACCUM), "--max_epochs", str(EPOCHS), "--dr_scale", "100",
-                     "--t_mode", "uniform", *extra, "--val_permille", str(HOLDOUT), "--val_pairs", "32",
-                     "--val_batch_pairs", "1", "--val_every", str(END), "--save_each_epoch", "--resume",
-                     "--mixed_precision", "bf16", "--gradient_checkpointing", "--num_workers", "0", "--seed", "0"]
-        train.parse(jobs[arm])
-        final[arm] = str(folder / arm / "final")
+def check_gpu(name):
+    """Require a BF16 CUDA device large enough for the chosen profile."""
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("Expected a BF16 CUDA device")
+    props = torch.cuda.get_device_properties(0)
+    memory = props.total_memory / 2**30
+    need = PROFILES[name].min_memory_gib
+    if memory < need:
+        raise RuntimeError(f"--profile {name} needs at least {need:g} GiB of GPU memory, but {props.name} has "
+                           f"{memory:.0f} GiB. Use --profile h100 on 80 GB cards.")
+    print(f"GPU: {props.name}, {memory:.0f} GiB, profile {name}", flush=True)
+
+
+def generation_args(out, prompts, profile):
+    return [*COMMON, "--out", str(out / "pairs"), "--prompts", str(prompts),
+            "--n_prompts", str(N), "--save_png_first", str(N), "--base_seed", "0", "--k", "2",
+            "--cfg", "1", "--steps", "50", "--resolution", "512", "--max_sequence_length", "128",
+            "--batch_images", str(profile.pair_images), "--text_batch", str(profile.text_batch),
+            "--vae_batch", str(profile.vae_batch), "--label_reward", "hpsv2"]
+
+
+def train_args(out, arm):
+    peak_lr, min_lr, extra = ARM_SETTINGS[arm]
+    return [*COMMON, "--data", str(out / "pairs/shard_00"), "--out", str(out / "train" / arm), "--methods", arm,
+            "--finetune", "lora", "--rank", "32", "--lora_alpha", "32", "--beta", "2000",
+            "--lr", peak_lr, "--min_lr", min_lr, "--warmup", "500", "--batch_pairs", "1",
+            "--grad_accum", str(ACCUM), "--max_epochs", str(EPOCHS), "--dr_scale", "100",
+            "--t_mode", "uniform", *extra, "--val_permille", str(HOLDOUT), "--val_pairs", "32",
+            "--val_batch_pairs", "1", "--val_every", str(END), "--save_each_epoch", "--resume",
+            "--mixed_precision", "bf16", "--gradient_checkpointing", "--num_workers", "0", "--seed", "0"]
+
+
+def evaluation_args(out, test, profile):
+    final = {arm: str(out / "train" / arm / arm / "final") for arm in ARMS}
     metrics = ",".join(PAPER_METRICS)
-    evaluation = [*COMMON, "--prompts", str(test), "--out", str(test.parent), "--n", "0", "--seeds", "0",
-                  "--methods", final["v033"], "base", final["pnapo"], "--names", "flowratio_v033", "base", "pnapo",
-                  "--resolution", "1024", "--steps", "50", "--cfg", "1", "--max_sequence_length", "256",
-                  "--batch", "2", "--score-batch", "8", "--precision", "bf16", "--strict", "--scorers", metrics,
-                  "--table-reference", "flowratio_v033", "--table-metrics", metrics, "--report-means",
-                  "--bootstrap", "10000"]
+    return [*COMMON, "--prompts", str(test), "--out", str(test.parent), "--n", "0", "--seeds", "0",
+            "--methods", final["v033"], "base", final["pnapo"], "--names", "flowratio_v033", "base", "pnapo",
+            "--resolution", "1024", "--steps", "50", "--cfg", "1", "--max_sequence_length", "256",
+            "--batch", str(profile.render_batch), "--score-batch", str(profile.score_batch), "--precision", "bf16",
+            "--strict", "--scorers", metrics, "--table-reference", "flowratio_v033", "--table-metrics", metrics,
+            "--report-means", "--bootstrap", "10000"]
+
+
+def plan(out, prompts, test, profile="h100"):
+    """Return the frozen command lines. The h100 plan is byte-identical to the original reference run."""
+    spec = PROFILES[profile]
+    jobs = {arm: train_args(out, arm) for arm in ARMS}
+    for argv in jobs.values():
+        train.parse(argv)
+    evaluation = evaluation_args(out, test, spec)
     if len(ev.load_eval_prompts(ev.parse(evaluation))) != TEST:
         raise ValueError("Wrong evaluation prompt count")
     return dict(train_hash=TRAIN_HASH, test_hash=TEST_HASH, train_pairs=TRAIN, updates_per_epoch=UPDATES,
-                generate=generation, train=jobs, evaluate=evaluation)
+                generate=generation_args(out, prompts, spec), train=jobs, evaluate=evaluation)
+
+
+def freeze_plan(out, config):
+    try:
+        ev.check_cache(out / "plan.json", config)
+    except ValueError as error:
+        raise ValueError(f"{out / 'plan.json'} was written with other settings (LR schedule or --profile). Resume "
+                         f"with the profile that started this run, or choose a new --runs directory.") from error
 
 
 def launch(script, args):
     env = dict(os.environ, HF_HUB_OFFLINE="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-        env.pop(key, None)
+    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        env.pop(name, None)
     subprocess.run([sys.executable, "-u", str(Path(__file__).with_name(script)), *args], check=True, env=env)
 
 
@@ -171,32 +228,45 @@ def train_arm(out, arm, args):
     ev.check_cache(receipt, dict(args=args, checkpoints=[checkpoint_identity(p) for p in checkpoints]))
 
 
+def evaluate(out, argv):
+    launch("eval.py", argv)
+    cfg = ev.parse(argv)
+    root = Path(ev.proto_dir(cfg))
+    ci.run(root, repetitions=cfg.bootstrap)
+    summary = read_json(root / "summary.json")
+    if summary["n_images_per_method"] != TEST or set(summary["mean"]["all"]) != set(cfg.names):
+        raise ValueError("Incomplete OPDv1 evaluation")
+    write_json(out / "completed.json", dict(report=str(root / "summary.md"), images_per_model=TEST,
+                                           win_rate=summary["win_rate"]["all"]))
+    return root
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runs", type=Path, default=Path("runs"), help="parent directory for the experiment")
     parser.add_argument("--stage", choices=("pairs", "train", "all"), default="train",
                         help="stop after data generation, both LoRAs (default), or the OPDv1 report")
+    parser.add_argument("--profile", choices=tuple(PROFILES), default="h100",
+                        help="GPU throughput profile; keep the same value for every resume of a run")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare-only", action="store_true", help="verify inputs and offline cache on CPU, then exit")
     mode.add_argument("--download", action="store_true", help="download required weights, verify and exit on CPU")
     args = parser.parse_args()
-    runs = args.runs.resolve()
-    out = runs / RUN
+    out = args.runs.resolve() / RUN
     out.mkdir(parents=True, exist_ok=True)
     with FileLock(str(out / "pipeline.lock"), timeout=0):
         if not (out / "plan.json").exists() and any((out / name).exists() for name in ("pairs", "train")):
             raise ValueError(f"Untracked data in {out}. Use an empty --runs directory for a fresh experiment.")
         texts, prompts, test = freeze_inputs(out)
-        config = plan(out, prompts, test)
+        config = plan(out, prompts, test, args.profile)
         generation = vars(gen_pairs.parse(config["generate"]))
-        ev.check_cache(out / "plan.json", config)
-        print(f"Experiment: {out}", flush=True)
+        freeze_plan(out, config)
+        print(f"Experiment: {out} (profile {args.profile}: {PROFILES[args.profile].description})", flush=True)
         check_assets(args.stage == "all", download=args.download)
         print(f"{N} pairs, {TRAIN} train, {N - TRAIN} held out, {END} updates per arm, {TEST} test prompts", flush=True)
         if args.prepare_only or args.download:
             return
-        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-            raise RuntimeError("Expected a BF16 CUDA device")
+        check_gpu(args.profile)
         print("[1/4] Generating FLUX pairs and HPSv2.1 labels", flush=True)
         launch("gen_pairs.py", config["generate"])
         audit = check_shard(out, {"generation": generation}, texts, 0)
@@ -210,15 +280,7 @@ def main():
             print(f"Both LoRAs ready in {out / 'train'}", flush=True)
             return
         print("[4/4] Rendering and scoring FLUX, PNAPO and FlowRatio", flush=True)
-        launch("eval.py", config["evaluate"])
-        cfg = ev.parse(config["evaluate"])
-        root = Path(ev.proto_dir(cfg))
-        ci.run(root, repetitions=cfg.bootstrap)
-        summary = read_json(root / "summary.json")
-        if summary["n_images_per_method"] != TEST or set(summary["mean"]["all"]) != set(cfg.names):
-            raise ValueError("Incomplete OPDv1 evaluation")
-        write_json(out / "completed.json", dict(report=str(root / "summary.md"), images_per_model=TEST,
-                                               win_rate=summary["win_rate"]["all"]))
+        root = evaluate(out, config["evaluate"])
         print(f"Completed. Report in {root / 'summary.md'}", flush=True)
 
 
