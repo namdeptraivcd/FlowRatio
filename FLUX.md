@@ -16,8 +16,8 @@ Target setup: Linux x86-64, Python 3.10, one NVIDIA GPU with BF16 support, and a
 Your Hugging Face account needs access to [FLUX.1-dev](https://huggingface.co/black-forest-labs/FLUX.1-dev). Accept the license on the model page and log in with a read token. The script downloads only the Diffusers components it needs, pinned to revision `45d95c497444bbaebe766e1528792fc9158c0c3a`.
 
 ~~~bash
-git clone https://github.com/t1winter/floww.git
-cd floww
+git clone https://github.com/namdeptraivcd/FlowRatio.git
+cd FlowRatio
 bash scripts/setup_flux.sh
 source .venv/bin/activate
 ~~~
