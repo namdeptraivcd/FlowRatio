@@ -6,6 +6,8 @@ from pathlib import Path
 
 import torch
 
+MODEL = "stabilityai/stable-diffusion-3-medium-diffusers"
+REVISION = "ea42f8cef0f178587cf766dc8129abd379c90671"
 LORA_TARGETS = ["attn.add_k_proj", "attn.add_q_proj", "attn.add_v_proj", "attn.to_add_out",
                 "attn.to_k", "attn.to_out.0", "attn.to_q", "attn.to_v",
                 "attn2.to_k", "attn2.to_out.0", "attn2.to_q", "attn2.to_v"]

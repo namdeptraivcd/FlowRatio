@@ -137,13 +137,17 @@ def parse(argv=None):
     if bool(a.reward_mix) != bool(a.reward_scores):
         ap.error("use --reward_mix and --reward_scores together")
     names = {tok.strip().split(":")[0] for tok in a.methods.split(",")}
-    flux_pnapo = a.model == flux.MODEL and a.methods == "pnapo"
+    epoch_pnapo = a.methods == "pnapo" and bool(a.max_epochs) and getattr(a, "save_each_epoch", False)
     if a.model == flux.MODEL:
         if (a.methods not in ("v033", "pnapo") or a.finetune != "lora" or a.reward_mix
                 or not a.max_epochs or not getattr(a, "save_each_epoch", False)
                 or not 0 < a.min_lr <= a.lr or a.warmup < 0 or a.val_every < 1 or a.val_pairs < 1
-                or (flux_pnapo and a.n_t != 1)):
+                or (epoch_pnapo and a.n_t != 1)):
             ap.error("FLUX requires v033 or pnapo LoRA, epoch saves, a valid cosine floor and original labels")
+    if epoch_pnapo:
+        if (a.finetune != "lora" or a.reward_mix or a.n_t != 1
+                or not 0 < a.min_lr <= a.lr or a.warmup < 0 or a.val_every < 1 or a.val_pairs < 1):
+            ap.error("epoch-checkpointed PNAPO requires one LoRA, --n_t 1, a valid cosine floor and original labels")
     extra = ("winner_cfg", "winner_huber", "null_condition", "hold_steps")
     if "v032" in names:
         if (a.methods != "v032" or a.n_t != 2 or a.t_mode != "uniform" or a.finetune != "lora"
@@ -169,10 +173,10 @@ def parse(argv=None):
             ap.error("v031/v033 require one LoRA, --n_t 4, uniform time, original rewards, --max_epochs and saves")
         if not (0 < a.min_lr <= a.lr and 0 <= a.winner_cap <= 1 and 0 <= a.winner_decay < 1 and a.warmup >= 0):
             ap.error("invalid batch winner LR, warmup, cap or decay")
-    elif a.resume and a.methods != "v032" and not flux_pnapo:
-        ap.error("--resume requires v031, v032, v033 or FLUX PNAPO")
-    if getattr(a, "save_each_epoch", False) and a.methods not in ("v032", "v033") and not flux_pnapo:
-        ap.error("--save_each_epoch requires v032, v033 or FLUX PNAPO")
+    elif a.resume and a.methods != "v032" and not epoch_pnapo:
+        ap.error("--resume requires v031, v032, v033 or epoch-checkpointed PNAPO")
+    if getattr(a, "save_each_epoch", False) and a.methods not in ("v032", "v033") and not epoch_pnapo:
+        ap.error("--save_each_epoch requires v032, v033 or epoch-checkpointed PNAPO")
     return a
 
 
@@ -303,8 +307,9 @@ def main(argv=None):
     use_null = use_v032 and a.winner_cfg > 1
     guarded = batch_winner or use_v032
     is_flux = a.model == flux.MODEL
+    epoch_pnapo = a.methods == "pnapo" and bool(a.max_epochs) and save_each_epoch
     predict = flux.velocity if is_flux else velocity
-    checkpointed = guarded or is_flux
+    checkpointed = guarded or is_flux or epoch_pnapo
     if checkpointed and world != 1:
         raise ValueError(f"{a.methods} requires one process for resumable updates")
     methods = list(specs)
@@ -331,7 +336,7 @@ def main(argv=None):
     usable_pairs = (len(ds) // global_micro_batch) * global_micro_batch
     if not usable_pairs:
         raise ValueError(f"Training needs at least {global_micro_batch} eligible train pairs")
-    if (balanced_rows or is_flux) and usable_pairs != len(ds):
+    if (balanced_rows or is_flux or epoch_pnapo) and usable_pairs != len(ds):
         raise ValueError("The microbatch size must divide the number of training pairs")
     total_micro = a.max_steps * a.grad_accum
     micro_per_epoch = usable_pairs // global_micro_batch
@@ -341,14 +346,14 @@ def main(argv=None):
         a.max_steps = (total_micro + a.grad_accum - 1) // a.grad_accum
         if save_each_epoch:
             a.max_steps = a.max_epochs * updates_per_epoch
-    if batch_winner or is_flux:
+    if batch_winner or is_flux or epoch_pnapo:
         hold_steps = updates_per_epoch
         if a.warmup > hold_steps:
             raise ValueError(f"{a.methods} warmup must finish within the first epoch")
     if use_v032:
         from pv01.v032 import GuidedWinnerControl, winner_confidence
         hold_steps = a.hold_steps
-    if use_v032 or balanced_rows or is_flux:
+    if use_v032 or balanced_rows or is_flux or epoch_pnapo:
         if (use_v032 and hold_steps >= a.max_steps) or not len(val):
             raise ValueError(f"{a.methods} requires a valid schedule and nonempty held-out validation data")
         if ds.info["model"] != a.model or ds.info["revision"] != a.revision:
@@ -723,7 +728,7 @@ def main(argv=None):
             epoch, skip = divmod(micro * global_micro_batch, usable_pairs)
             log({"step": step, "resume_from": str(latest), "pairs_seen": micro * global_micro_batch})
     if not step:
-        log({"step": 0, **stats, **({} if use_v032 or balanced_rows or is_flux else {"val": validate(0) if rank == 0 else {}})})
+        log({"step": 0, **stats, **({} if use_v032 or balanced_rows or is_flux or epoch_pnapo else {"val": validate(0) if rank == 0 else {}})})
     t0, agg = time.time(), {}
     trajectory_samples = []
     tr.train()
@@ -861,7 +866,7 @@ def main(argv=None):
             allc = [torch.zeros_like(c) for _ in range(world)]
             torch.distributed.all_gather(allc, c)
             assert all(torch.allclose(x, allc[0], rtol=1e-6, atol=1e-6) for x in allc), f"ranks out of sync ({m})"
-    if use_v032 or balanced_rows or is_flux:
+    if use_v032 or balanced_rows or is_flux or epoch_pnapo:
         # Publish the usual final/ path without duplicating the last adapter.
         link = adapter_dir / "final"
         target = adapter_dir / f"checkpoint-{step}"
